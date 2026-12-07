@@ -1,0 +1,22 @@
+# 构建产物
+obj/
+libs/
+_b/
+*.o
+*.d
+*.a
+
+# 日志
+*.log
+
+# Frida 静态库（192MB，超出 GitHub 单文件限制）
+# 需自行下载 frida-gumjs-devkit-16.7.14-android-arm64.tar.xz 并解压到
+# jni/third/Frida/arm64-v8a/ 下，见该目录 README
+jni/third/Frida/arm64-v8a/libfrida-gumjs.a
+
+# 临时文件
+*.tmp
+*.bak
+*.orig
+*~
+.DS_Store
