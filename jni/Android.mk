@@ -65,6 +65,7 @@ LOCAL_SRC_FILES := \
     UI/AppIcon.cpp \
     UI/UiTask.cpp \
     UI/LogFmt.cpp \
+    Core/Patcher.cpp \
     Engines/Il2CppDumper/Il2CppDumperEngine.cpp \
     Engines/Il2CppDumper/il2cpp_dump.cpp \
     Engines/Il2CppDumper/xdl/xdl.c \

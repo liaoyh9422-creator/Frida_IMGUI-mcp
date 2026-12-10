@@ -46,7 +46,7 @@
 #ifndef FMCP_BUILD_STAMP
 #define FMCP_BUILD_STAMP "dev"
 #endif
-#define FMCP_VERSION     "3.1-ai"
+#define FMCP_VERSION     "3.2-ai"
 #define FMCP_FEATURES    "sdk/template/dryrun/trace/lazy-path"
 
 namespace Cfg {

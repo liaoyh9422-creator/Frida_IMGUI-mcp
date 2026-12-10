@@ -8,7 +8,6 @@ namespace Il2Cpp {
 namespace {
 
 // frida-il2cpp-bridge v0.14.0 compiled bundle
-// 由原项目 Il2CppBridge.cpp 提取
 static const char kBundle[] = R"I2CJS("use strict";
 var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
     var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
@@ -4296,6 +4295,74 @@ function __uObj(handle) {
     }
 }
 
+// ============================================================
+// 地址 → 方法名（用于 backtrace 符号化）
+// ============================================================
+
+/** 把绝对地址转成 Class.Method 或模块+偏移 */
+function __uAddrToName(addr) {
+    try {
+        var p = (typeof addr === 'string') ? ptr(addr) : addr;
+
+        // 1) Frida 符号
+        try {
+            var ds = DebugSymbol.fromAddress(p);
+            if (ds && ds.name) return ds.name + (ds.moduleName ? ' @' + ds.moduleName : '');
+        } catch (e) { }
+
+        // 2) 模块
+        var mod = Process.findModuleByAddress(p);
+        if (!mod) return p.toString();
+
+        // 3) il2cpp RVA 索引（首次构建，之后 O(log n) 查找）
+        if (mod.name.indexOf('libil2cpp') >= 0 && typeof __U !== 'undefined' && __U.classes) {
+            if (!__SHARED.rvaIndex) {
+                // 构建 RVA → 方法名 的排序索引
+                var idx = [];
+                for (var i = 0; i < __U.classes.length; i++) {
+                    var e = __U.classes[i];
+                    var ms;
+                    try { ms = e.cls.methods; } catch (x) { continue; }
+                    for (var k = 0; k < ms.length; k++) {
+                        var mr = 0;
+                        try { mr = ms[k].relativeVirtualAddress >>> 0; } catch (x) { continue; }
+                        if (mr === 0) continue;
+                        var cn = '', mn = '';
+                        try { cn = e.name; } catch (x) { }
+                        try { mn = ms[k].name; } catch (x) { }
+                        idx.push([mr, cn + '.' + mn]);
+                    }
+                }
+                idx.sort(function (a, b) { return a[0] - b[0]; });
+                __SHARED.rvaIndex = idx;
+            }
+
+            var arr = __SHARED.rvaIndex;
+            var rva = p.sub(mod.base).toNumber();
+
+            // 二分找 <= rva 的最后一个
+            var lo = 0, hi = arr.length - 1, best = -1;
+            while (lo <= hi) {
+                var mid = (lo + hi) >> 1;
+                if (arr[mid][0] <= rva) { best = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+
+            if (best >= 0) {
+                var delta = rva - arr[best][0];
+                if (delta < 0x1000) {   // 方法体内
+                    return arr[best][1] + (delta ? '+0x' + delta.toString(16) : '');
+                }
+            }
+        }
+
+        // 4) 退化
+        return mod.name.replace(/^.*\//, '') + '+0x' + p.sub(mod.base).toString(16);
+    } catch (e) {
+        return String(addr);
+    }
+}
+
 /** 把 handle 包装成 Il2Cpp.Array */
 function __uArr(handle) {
     if (handle === null || handle === undefined) return null;
@@ -5067,10 +5134,35 @@ globalThis.U = {
                     var pieces = [];
                     for (var i = 0; i < pc && i < 8; i++) {
                         var v;
-                        try { v = args[i].toString(); } catch (e) { v = '?'; }
+                        try {
+                            // 指针参数尝试解成对象信息
+                            if (typeof opts.resolvePtr === 'function') {
+                                v = opts.resolvePtr(args[i], i) || args[i].toString();
+                            } else {
+                                v = args[i].toString();
+                            }
+                        } catch (e) { v = '?'; }
                         pieces.push('a' + i + '=' + v);
                     }
                     line += ' @' + this.returnAddress + ' ' + pieces.join(' ');
+
+                    // 调用栈回溯
+                    if (opts.backtrace) {
+                        var depth = typeof opts.backtrace === 'number' ? opts.backtrace : 6;
+                        try {
+                            var bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
+                            var frames = [];
+                            for (var k = 0; k < bt.length && k < depth; k++) {
+                                var nm = '';
+                                try { nm = __uAddrToName(bt[k]); }
+                                catch (e4) { nm = bt[k].toString() + '(sym-err)'; }
+                                frames.push(nm);
+                            }
+                            line += '\n    <- ' + frames.join('\n    <- ');
+                        } catch (e3) {
+                            line += ' [backtrace failed: ' + (e3 && e3.message ? e3.message : String(e3)) + ']';
+                        }
+                    }
                 } catch (e) {
                     line += ' <' + e.message + '>';
                 }
@@ -5472,6 +5564,363 @@ globalThis.U = {
         if (!fn) throw new Error('NativeFunction unavailable');
         var d = Il2Cpp.delegate(fn, cls);
         return d.handle ? d.handle.toString() : d;
+    },
+
+    // ============================================================
+    // 类详情（增强版 dump）
+    // ============================================================
+
+    /**
+     * 详细类信息：父类链、接口、字段、方法、属性
+     * @param className  类名
+     * @param opts       { fields:true, methods:true, parents:true, interfaces:true }
+     */
+    describe: function (className, opts) {
+        opts = opts || {};
+        var wantFields = opts.fields !== false;
+        var wantMethods = opts.methods !== false;
+        var wantParents = opts.parents !== false;
+        var wantIfaces = opts.interfaces !== false;
+
+        try {
+            var e = __uFindClass(className);
+            if (!e) throw new Error('class not found: ' + className);
+
+            var out = {
+                name: e.fullName,
+                assembly: e.assembly,
+                namespace: e.ns || ''
+            };
+
+            // ---- 父类链 ----
+            if (wantParents) {
+                var chain = [];
+                var cur = e.cls;
+                var guard = 0;
+                while (cur && guard++ < 20) {
+                    var pn = '';
+                    try { pn = cur.name; } catch (x) { break; }
+                    chain.push(pn);
+                    try { cur = cur.parent; } catch (x) { break; }
+                    if (cur && cur.handle.isNull()) break;
+                }
+                out.parents = chain;
+            }
+
+            // ---- 接口 ----
+            if (wantIfaces) {
+                var ifaces = [];
+                try {
+                    var ic = e.cls.interfaces;
+                    for (var i = 0; i < ic.length; i++) {
+                        var iname = '';
+                        try { iname = ic[i].name; } catch (x) { continue; }
+                        ifaces.push(iname);
+                    }
+                } catch (x) { }
+                out.interfaces = ifaces;
+            }
+
+            // ---- 类型标志 ----
+            try { out.isEnum = e.cls.isEnum; } catch (x) { }
+            try { out.isValueType = e.cls.isValueType; } catch (x) { }
+            try { out.isAbstract = e.cls.isAbstract; } catch (x) { }
+            try { out.instanceSize = e.cls.instanceSize; } catch (x) { }
+
+            // ---- 字段 ----
+            if (wantFields) {
+                var fs = __uFieldNames(e.cls);
+                var fdetail = [];
+                for (var k = 0; k < fs.length; k++) {
+                    var fd = { name: fs[k] };
+                    try {
+                        var fo = e.cls.field(fs[k]);
+                        try { fd.type = fo.type.name; } catch (x) { }
+                        try { fd.offset = fo.offset; } catch (x) { }
+                        try { fd.isStatic = fo.isStatic; } catch (x) { }
+                    } catch (x) { }
+                    fdetail.push(fd);
+                }
+                out.fieldCount = fdetail.length;
+                out.fields = fdetail;
+            }
+
+            // ---- 方法 ----
+            if (wantMethods) {
+                var ms = [];
+                try { ms = e.cls.methods; } catch (x) { }
+                var mdetail = [];
+                for (var j = 0; j < ms.length; j++) {
+                    var md = { name: '' };
+                    try { md.name = ms[j].name; } catch (x) { continue; }
+                    try { md.params = ms[j].parameterCount; } catch (x) { }
+                    try { md.rva = '0x' + (ms[j].relativeVirtualAddress >>> 0).toString(16); } catch (x) { }
+                    try { md.isStatic = ms[j].isStatic; } catch (x) { }
+                    try { md.returnType = ms[j].returnType.name; } catch (x) { }
+                    mdetail.push(md);
+                }
+                out.methodCount = mdetail.length;
+                out.methods = mdetail;
+            }
+
+            return out;
+        } catch (e) {
+            return { error: e.message };
+        }
+    },
+
+    // ============================================================
+    // 交叉引用（找谁调用了某个方法）
+    // ============================================================
+
+    /**
+     * 扫描 .text 中的 BL 指令，找出调用目标方法的位置
+     *
+     * ARM64 BL 编码：
+     *   31..26 = 100101
+     *   25..0  = imm26 (偏移 / 4，符号扩展到 28 位)
+     *
+     * @param path      目标方法路径 Class.Method
+     * @param method    'il2cpp'（只扫 libil2cpp.so）或 true（全进程）
+     * @param limit     最多返回多少条
+     */
+    xref: function (path, limit) {
+        limit = limit || 50;
+        try {
+            // ---- 1) 解析目标方法地址 ----
+            var loc = __uSplitPath(path);
+            if (!loc) throw new Error('need Class.Method');
+
+            var entry = __uFindClass(loc.parent);
+            if (!entry) throw new Error('class not found: ' + loc.parent);
+
+            var m = null;
+            try { m = entry.cls.method(loc.field); } catch (e) {
+                throw new Error('method not found: ' + loc.field);
+            }
+
+            var targetAddr = m.virtualAddress;
+            // 解跳板
+            if (targetAddr.readU32() === 0x58000051) {
+                targetAddr = targetAddr.add(8).readPointer();
+            }
+
+            // ---- 2) 扫模块的 .text ----
+            var mod = Process.findModuleByAddress(targetAddr);
+            if (!mod) throw new Error('module not found');
+
+            var modStart = mod.base;
+            var modEnd = mod.base.add(mod.size);
+
+            var hits = [];
+            var scanned = 0;
+
+            // 逐 4 字节扫（ARM64 指令对齐）
+            var cur = modStart;
+            while (cur.compare(modEnd) < 0 && hits.length < limit) {
+                var insn;
+                try { insn = cur.readU32(); } catch (e) {
+                    // 不可读页，跳过 4KB
+                    cur = cur.add(4096);
+                    continue;
+                }
+                scanned++;
+
+                // BL: 0x94000000 掩码
+                if ((insn & 0xFC000000) === 0x94000000) {
+                    var imm26 = insn & 0x03FFFFFF;
+                    // 符号扩展 26 位 -> 28 位，左移 2
+                    if (imm26 & 0x02000000) imm26 = imm26 - 0x04000000;
+                    var tgt = cur.add(imm26 * 4);
+
+                    if (tgt.equals(targetAddr)) {
+                        var off = cur.sub(mod.base);
+                        hits.push({
+                            addr: cur.toString(),
+                            module: mod.name,
+                            rva: '0x' + off.toString(16)
+                        });
+                    }
+                }
+
+                cur = cur.add(4);
+                if (scanned > 8000000) break;   // 防止卡死（~32MB）
+            }
+
+            return {
+                target: targetAddr.toString(),
+                module: mod.name,
+                scannedInstr: scanned,
+                count: hits.length,
+                hits: hits
+            };
+        } catch (e) {
+            return { error: e.message };
+        }
+    },
+
+    // ============================================================
+    // 场景对象枚举（GameObject / Transform / 任意类）
+    // ============================================================
+
+    /**
+     * 枚举场景对象
+     * @param className  类名，默认 UnityEngine.GameObject
+     * @param withPos    是否附带世界坐标（仅 GameObject/Transform 有效）
+     * @param limit      最大返回数量
+     */
+    scene: function (className, withPos, limit) {
+        className = className || 'UnityEngine.GameObject';
+        limit = limit || 100;
+
+        try {
+            var entry = __uFindClass(className);
+            if (!entry) throw new Error('class not found: ' + className);
+
+            // 三级查找：单例 → liveness API → GC
+            var objects = [];
+
+            // 1) 尝试 il2cpp liveness calculation（最完整）
+            try {
+                if (typeof Il2Cpp.exports === 'object' &&
+                    Il2Cpp.exports.unityLivenessCalculationBegin) {
+                    var arr = [];
+                    Il2Cpp.exports.unityLivenessCalculationBegin(
+                        entry.cls, 0,
+                        new NativeCallback(function (ptr, size, ud) {
+                            // ptr 是 Il2CppObject** 数组
+                        }, 'void', ['pointer', 'int', 'pointer']),
+                        ptr(0), ptr(0), ptr(0));
+                }
+            } catch (e) { }
+
+            // 2) GC 扫描（可靠）
+            try {
+                if (Il2Cpp.gc && typeof Il2Cpp.gc.choose === 'function') {
+                    var it = Il2Cpp.gc.choose(entry.cls);
+                    it.forEach(function (o) {
+                        if (objects.length < limit) objects.push(o);
+                    });
+                }
+            } catch (e) { }
+
+            var out = [];
+            for (var i = 0; i < objects.length; i++) {
+                var o = objects[i];
+                var item = { handle: '' };
+                try { item.handle = o.handle.toString(); } catch (e) { continue; }
+
+                // 取名字
+                try {
+                    var n = o.method('get_name').invoke();
+                    item.name = n ? String(n) : '';
+                } catch (e) { }
+
+                // 取坐标
+                if (withPos) {
+                    try {
+                        var tf = o.method('get_transform').invoke();
+                        if (tf) {
+                            var pos = tf.method('get_position').invoke();
+                            if (pos) {
+                                var p = pos.handle ? pos.handle : pos;
+                                item.pos = {
+                                    x: p.readFloat(),
+                                    y: p.add(4).readFloat(),
+                                    z: p.add(8).readFloat()
+                                };
+                            }
+                        }
+                    } catch (e) { }
+                }
+
+                out.push(item);
+            }
+
+            return { source: 'gc', count: out.length, items: out };
+        } catch (e) {
+            return { error: e.message };
+        }
+    },
+
+    // ============================================================
+    // 世界坐标 → 屏幕坐标
+    // ============================================================
+
+    /**
+     * 世界坐标转屏幕坐标
+     * @param wx, wy, wz  世界坐标
+     * @returns { x, y, z, onScreen }  z>0 表示在相机前方
+     */
+    w2s: function (wx, wy, wz, camHandle) {
+        try {
+            // ---- 1) 准备（只做一次）----
+            if (!__SHARED.w2s) {
+                // 找相机
+                var cam = null;
+                try {
+                    var it = Il2Cpp.gc.choose(__uFindClass('UnityEngine.Camera').cls);
+                    it.forEach(function (o) { if (!cam) cam = o; });
+                } catch (e) { }
+                if (!cam) throw new Error('no camera available');
+
+                // 找 WorldToScreenPoint(Vector3, Eye)
+                var ms = cam.class.methods;
+                var m = null;
+                for (var i = 0; i < ms.length; i++) {
+                    var n = ''; try { n = ms[i].name; } catch (e) { continue; }
+                    if (n !== 'WorldToScreenPoint') continue;
+                    var pc = 0; try { pc = ms[i].parameterCount; } catch (e) { }
+                    if (pc === 2) { m = ms[i]; break; }
+                }
+                if (!m) throw new Error('WorldToScreenPoint(Vector3,Eye) not found');
+
+                var addr = m.virtualAddress;
+                if (addr.readU32() === 0x58000051) addr = addr.add(8).readPointer();
+
+                var FN = new NativeFunction(addr, 'void',
+                        ['pointer', 'float', 'float', 'float', 'int']);
+
+                // 长期 hook：每次调用后把 Vector3 返回值存到共享区
+                var slot = { x: 0, y: 0, z: 0, has: false };
+                var listener = Interceptor.attach(addr, {
+                    onLeave: function (r) {
+                        try {
+                            slot.x = this.context.s0;
+                            slot.y = this.context.s1;
+                            slot.z = this.context.s2;
+                            slot.has = true;
+                        } catch (e) { }
+                    }
+                });
+
+                __SHARED.w2s = { fn: FN, cam: cam, slot: slot, listener: listener };
+            }
+
+            var W = __SHARED.w2s;
+
+            // 允许临时换相机
+            var target = camHandle ? __uObj(camHandle) : W.cam;
+            if (!target) throw new Error('camera unavailable');
+
+            // ---- 2) 调用 ----
+            W.slot.has = false;
+            W.fn(target.handle, wx, wy, wz, 0);
+
+            if (!W.slot.has) {
+                return { error: '返回值未捕获（hook 未触发）' };
+            }
+
+            return {
+                x: W.slot.x,
+                y: W.slot.y,
+                z: W.slot.z,
+                onScreen: W.slot.z < 0,      // Unity: 负 z 表示在相机前方
+                cam: target.handle ? target.handle.toString() : '?'
+            };
+        } catch (e) {
+            return { error: e.message };
+        }
     },
 
     // ============================================================

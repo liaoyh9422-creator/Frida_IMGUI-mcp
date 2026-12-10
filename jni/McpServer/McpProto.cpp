@@ -3,6 +3,7 @@
 #include "Log.h"
 #include "JsEngine.h"
 #include "Il2CppDumperEngine.h"
+#include "Patcher.h"
 
 #ifndef FMCP_BUILD_STAMP
 #define FMCP_BUILD_STAMP "dev"
@@ -104,6 +105,12 @@ ValuePtr GetToolDefinitions() {
         "action=unhook   移除 Hook\n"
         "action=hooks    列出当前 Hook\n"
         "action=dump     原生引擎导出 dump.cs + script.json（可喂 IDA/Ghidra）\n"
+        "action=patch    方法改为直接返回常量（retType / value）\n"
+        "action=restore  按 address + hex 还原方法原始字节\n"
+        "action=xref     扫 .text 找谁调用了这个方法\n"
+        "action=describe 类全貌：父类链 / 接口 / 字段 / 方法\n"
+        "action=scene    枚举场景对象，withPos 可带世界坐标\n"
+        "action=w2s      世界坐标转屏幕坐标\n"
         "\n"
         "路径语法：Class.staticField.member.<field>k__BackingField\n"
         "例：GameManager.BHFKHPKFDPP.mUserData.<gold>k__BackingField",
@@ -111,19 +118,26 @@ ValuePtr GetToolDefinitions() {
             {"action", PropEnum("string", "操作",
                 {"probe","find","fields","methods","read","write","call",
                  "hook","unhook","hooks","dump","nativeCall",
-                 "readAt","writeAt","instances","arr","boxed","gc","attachException"})},
+                 "readAt","writeAt","instances","arr","boxed","gc","attachException",
+                 "patch","restore","w2s","scene","xref","describe"})},
             {"onMainThread", Prop("boolean", "call 时是否切到 Java 主线程（Unity API 必须）")},
             {"module",      Prop("string", "nativeCall 的模块名，默认 libil2cpp.so")},
             {"offset",      Prop("string", "nativeCall 的模块内偏移，如 0x1234")},
             {"address",     Prop("string", "nativeCall 的绝对地址（优先于 offset）")},
-            {"retType",     Prop("string", "nativeCall 返回类型，默认 void")},
+            {"retType",     Prop("string", "nativeCall：返回类型，默认 void；patch：void/bool/int32/uint32/int64/float/double")},
             {"argTypes",    Prop("string", "nativeCall 参数类型 JSON 数组，如 [\"int\",\"pointer\"]")},
             {"argValues",   Prop("string", "nativeCall 参数值 JSON 数组，如 [1,\"0x1234\"]")},
             {"callCount",   Prop("number", "nativeCall 调用次数，默认 1")},
             {"interval",    Prop("number", "nativeCall 调用间隔 ms，默认 0")},
-            {"handle",      Prop("string", "readAt/writeAt/arr 的对象或数组指针")},
+            {"handle",      Prop("string", "readAt/writeAt/arr 的对象或数组指针；w2s 时指定相机句柄")},
             {"index",       Prop("number", "arr.get/set 的索引")},
             {"elemType",    Prop("string", "类型名：System.Int32 / int32（两者都支持）")},
+            {"hex",         Prop("string", "restore：原始字节 hex")},
+            {"backtrace",   Prop("number", "hook：调用栈深度，0=关闭")},
+            {"x", Prop("number", "w2s 世界坐标 X")},
+            {"y", Prop("number", "w2s 世界坐标 Y")},
+            {"z", Prop("number", "w2s 世界坐标 Z")},
+            {"withPos",    Prop("boolean", "scene：是否取世界坐标")},
             {"kind",      PropEnum("string", "find 的查找类型", {"class","field","singleton"})},
             {"query",     Prop("string", "find 的搜索子串")},
             {"className", Prop("string", "目标类名（fields/methods 用）")},
@@ -428,10 +442,13 @@ try {
         std::string tag = a->strOf("tag");
         bool onLeave = a->has("onLeave") ? a->boolOf("onLeave", true) : true;
 
+        int btDepth = a->has("backtrace") ? (int) a->numOf("backtrace", 0) : 0;
+
         std::string js;
         js += "Il2Cpp.perform(function(){ try { U.build();";
         js += " var r = U.hook(" + J(path) + ",{onLeave:" +
-              (onLeave ? "true" : "false") + "}," + J(tag) + ");";
+              (onLeave ? "true" : "false") +
+              ",backtrace:" + std::to_string(btDepth) + "}," + J(tag) + ");";
         js += " console.log('RESULT=' + JSON.stringify(r));";
         js += " } catch(e) { console.log('ERR:' + e.message); } });";
 
@@ -564,6 +581,131 @@ try {
     if (action == "attachException") {
         std::string out = RunKit("console.log('RESULT=' + JSON.stringify(U.attachException('exc')));",
                                  8000, "_exc");
+        if (IsErr(out)) { isError = true; return Value::Str(out); }
+        return Value::Str(out);
+    }
+
+    // ---------- patch ----------
+    if (action == "patch") {
+        std::string path = a->strOf("path");
+        std::string val  = a->strOf("value");
+        std::string rt   = a->strOf("retType", "void");
+        if (path.empty()) { isError = true; return Value::Str("path 必填"); }
+
+        LOGI("[patch] 定位 %s", path.c_str());
+        Patch::Target t = Patch::Locate(path);
+        if (!t.found) {
+            isError = true;
+            return Value::Str("定位失败: " + t.error);
+        }
+
+        Patch::Value pv;
+        if (rt == "void")        pv = Patch::Value::Void();
+        else if (rt == "bool")   pv = Patch::Value::Bool(val == "true" || val == "1");
+        else if (rt == "int32")  pv = Patch::Value::Int32((int32_t) atoll(val.c_str()));
+        else if (rt == "uint32") pv = Patch::Value::UInt32((uint32_t) strtoul(val.c_str(), nullptr, 0));
+        else if (rt == "int64")  pv = Patch::Value::Int64((int64_t) atoll(val.c_str()));
+        else if (rt == "float")  pv = Patch::Value::Float((float) atof(val.c_str()));
+        else if (rt == "double") pv = Patch::Value::Double(atof(val.c_str()));
+        else { isError = true; return Value::Str("不支持的 retType: " + rt); }
+
+        auto res = Patch::ApplyReturn(t, pv);
+
+        auto o = Value::Obj();
+        o->set("ok", res.ok);
+        o->set("addr", (long) res.addr);
+        o->set("trampoline", t.wasTrampoline);
+        o->set("bytes", (int) res.bytes);
+        o->set("code", res.code);
+        o->set("original", res.original);
+        if (!res.ok) {
+            o->set("error", res.error);
+            isError = true;
+        } else {
+            LOGOK("[patch] 已写入 %zu 字节 @ 0x%lx", res.bytes, (unsigned long) res.addr);
+        }
+        return o;
+    }
+
+    // ---------- restore ----------
+    if (action == "restore") {
+        std::string addrStr = a->strOf("address");
+        std::string hex     = a->strOf("hex");
+        if (addrStr.empty() || hex.empty()) {
+            isError = true;
+            return Value::Str("address 与 hex 必填");
+        }
+        uintptr_t addr = (uintptr_t) strtoull(addrStr.c_str(), nullptr, 0);
+        bool ok = Patch::Restore(addr, hex);
+
+        auto o = Value::Obj();
+        o->set("ok", ok);
+        o->set("addr", (long) addr);
+        if (!ok) { o->set("error", "还原失败"); isError = true; }
+        return o;
+    }
+
+    // ---------- xref ----------
+    if (action == "xref") {
+        std::string path = a->strOf("path");
+        if (path.empty()) { isError = true; return Value::Str("path 必填（Class.Method）"); }
+        int lim = (int) a->numOf("limit", 50);
+
+        char buf[320];
+        snprintf(buf, sizeof(buf),
+                 "console.log('RESULT=' + JSON.stringify(U.xref(%s,%d)));",
+                 J(path).c_str(), lim);
+        std::string out = RunKit(buf, 40000, "_xref");
+        if (IsErr(out)) { isError = true; return Value::Str(out); }
+        return Value::Str(out);
+    }
+
+    // ---------- describe ----------
+    if (action == "describe") {
+        std::string cn = a->strOf("className");
+        if (cn.empty()) { isError = true; return Value::Str("className 必填"); }
+
+        char buf[320];
+        snprintf(buf, sizeof(buf),
+                 "console.log('RESULT=' + JSON.stringify(U.describe(%s,{})));",
+                 J(cn).c_str());
+        std::string out = RunKit(buf, 25000, "_describe");
+        if (IsErr(out)) { isError = true; return Value::Str(out); }
+        return Value::Str(out);
+    }
+
+    // ---------- scene ----------
+    if (action == "scene") {
+        std::string cn = a->strOf("className", "UnityEngine.GameObject");
+        bool withPos = a->has("withPos") ? a->boolOf("withPos", false) : false;
+        int lim = (int) a->numOf("limit", 50);
+
+        char buf[320];
+        snprintf(buf, sizeof(buf),
+                 "console.log('RESULT=' + JSON.stringify(U.scene(%s,%s,%d)));",
+                 J(cn).c_str(), withPos ? "true" : "false", lim);
+        std::string out = RunKit(buf, 25000, "_scene");
+        if (IsErr(out)) { isError = true; return Value::Str(out); }
+        return Value::Str(out);
+    }
+
+    // ---------- w2s ----------
+    if (action == "w2s") {
+        double x = a->has("x") ? a->numOf("x", 0) : 0;
+        double y = a->has("y") ? a->numOf("y", 0) : 0;
+        double z = a->has("z") ? a->numOf("z", 0) : 0;
+
+        std::string ch = a->strOf("handle");
+        char buf[320];
+        if (ch.empty()) {
+            snprintf(buf, sizeof(buf),
+                     "console.log('RESULT=' + JSON.stringify(U.w2s(%f,%f,%f)));", x, y, z);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "console.log('RESULT=' + JSON.stringify(U.w2s(%f,%f,%f,%s)));",
+                     x, y, z, J(ch).c_str());
+        }
+        std::string out = RunKit(buf, 12000, "_w2s");
         if (IsErr(out)) { isError = true; return Value::Str(out); }
         return Value::Str(out);
     }
@@ -820,7 +962,7 @@ std::string HandleRequest(const std::string& body) {
 
         auto info = Value::Obj();
         info->set("name", "frida-imgui-mcp");
-        info->set("version", "3.1-ai");
+        info->set("version", "3.2-ai");
         info->set("build", FMCP_BUILD_STAMP);
         result->set("serverInfo", info);
 

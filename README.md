@@ -1,13 +1,15 @@
 # Frida_IMGUI-mcp
 
-[![Version](https://img.shields.io/badge/version-3.1--ai-blue)](https://github.com/liaoyh9422-creator/Frida_IMGUI-mcp/releases)
+[![Version](https://img.shields.io/badge/version-3.2--ai-blue)](https://github.com/liaoyh9422-creator/Frida_IMGUI-mcp/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%20arm64-lightgrey)]()
 
 Unity IL2CPP 进程内工具链：**ImGui 悬浮窗 + GumJS 脚本引擎 + MCP 服务**。
 让 AI 直接连上游戏进程，完成侦察、读写、Hook、扫描、Dump。
 
-> 4 个 MCP 工具 / 30 个 action / U.* 32 个 API / W.* 5 个 API
+> 4 个 MCP 工具 / 38 个 action / U.* 37 个 API / W.* 5 个 API
+>
+> 变更记录见 [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -78,6 +80,8 @@ tail -f /sdcard/Download/FridaMCP/layer2.log
 | **Hook** | 拦截方法，抓参数与返回值 |
 | **扫描** | 全内存按值搜索 + 二次过滤 |
 | **Dump** | 原生引擎导出 dump.cs + script.json（可喂 IDA/Ghidra）|
+| **补丁** | 方法直接返回常量（void/bool/int32/int64/float/double），自动解跳板，可还原 |
+| **场景** | GameObject 枚举、世界坐标、世界转屏幕坐标 |
 | **AI 辅助** | SDK 快照、脚本模板、静态检查、模糊搜索 |
 | **隐藏** | maps 抹除 / ELF 头抹除 / 线程名伪装 |
 | **查询** | 从裸指针读字段、GC 实例枚举、异常监听 |
@@ -132,7 +136,7 @@ logcat -s FridaMCP
 
 ```
 [01:45:22][#055][INFO][inject] 组装 kit=1 ai=1 user=16 total=215455
-[01:45:22][#056][OK  ][core  ] 版本 3.1-ai  build=20260808-014443
+[01:45:22][#056][OK  ][core  ] 版本 3.2-ai  build=20260808-014443
 ```
 
 - **步骤号全局递增**，命中断在哪里就是哪里
@@ -148,7 +152,7 @@ logcat -s FridaMCP
 ### 启动自检
 
 ```
-[OK] 版本 3.1-ai  build=...
+[OK] 版本 3.2-ai  build=...
 [OK] 隐藏: maps 已抹除
 [OK] GumJS 就绪
 [OK] MCP 就绪: http://0.0.0.0:8892/mcp
@@ -201,7 +205,7 @@ http://127.0.0.1:8892/mcp
 
 ```json
 {"result":{"protocolVersion":"2025-06-18",
- "serverInfo":{"name":"frida-imgui-mcp","version":"3.1-ai","build":"20260808-014443"}}}
+ "serverInfo":{"name":"frida-imgui-mcp","version":"3.2-ai","build":"20260808-014443"}}}
 ```
 
 ---
@@ -314,12 +318,12 @@ TRACE=[{"op":"read","path":"...","value":"424242","type":"...ObscuredLong"}]
 ### hook / unhook / hooks
 
 ```json
-{"action":"hook","path":"UserData.get_gold","tag":"gg","onLeave":true}
+{"action":"hook","path":"UserData.get_gold","tag":"gg","onLeave":true,"backtrace":4}
 {"action":"unhook","id":1}
 {"action":"hooks"}
 ```
 
-Hook 会自动常驻，用 `get_logs` 读捕获内容。
+Hook 会自动常驻，用 `get_logs` 读捕获内容。`backtrace: N` 命中时打印 N 层调用栈（默认 0 = 关闭，深度越大越慢）。
 
 ### nativeCall
 
@@ -417,6 +421,74 @@ Hook 会自动常驻，用 `get_logs` 读捕获内容。
 ```
 
 `dump.cs` 可直接拖进 IDA / Ghidra。
+
+### patch / restore
+
+把方法改成「直接返回某个常量」。
+
+```json
+{"action":"patch","path":"SkillBehaviour.get_isReady","retType":"bool","value":"true"}
+{"action":"patch","path":"Player.get_hp","retType":"int32","value":"99999"}
+{"action":"restore","address":"0x7a12345678","hex":"fd7bbfa9"}
+```
+
+返回：
+
+```json
+{"ok":true,"addr":5281994000,"trampoline":false,"bytes":12,
+ "code":"20 00 80 52 c0 03 5f d6","original":"fd 7b bf a9 ..."}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `retType` | `void` / `bool` / `int32` / `uint32` / `int64` / `float` / `double` |
+| `trampoline` | 命中跳板时是否已追到真实函数体 |
+| `original` | 被覆盖的原始字节，直接喂给 `restore` 即可还原 |
+
+原理：内置 ARM64 指令编码器现场拼 `MOVZ / MOVK / FMOV + RET`，不依赖 asmjit。
+
+### xref
+
+扫目标方法所在模块的 `.text`，找出**谁在调用它**。
+
+```json
+{"action":"xref","path":"Player.get_hp","limit":50}
+```
+
+返回调用点地址、所属函数、命中的 `BL` 指令。适合回答「这个值是谁在改」。
+
+### describe
+
+一次给出类全貌：父类链、接口、字段、方法。
+
+```json
+{"action":"describe","className":"UserData"}
+```
+
+比 `fields` + `methods` 两次调用更省事，还带继承关系。
+
+### scene
+
+枚举场景对象。
+
+```json
+{"action":"scene","className":"UnityEngine.GameObject","withPos":true,"limit":50}
+```
+
+走 `Il2Cpp.gc.choose` 拿实例，`withPos:true` 时附带世界坐标。
+
+### w2s
+
+世界坐标 → 屏幕坐标。
+
+```json
+{"action":"w2s","x":12.5,"y":0.3,"z":-40}
+{"action":"w2s","x":12.5,"y":0.3,"z":-40,"handle":"0x7930a12000"}
+```
+
+返回 `{"x":640,"y":310,"z":42.1,"onScreen":true}`。
+
+首次调用会定位 `Camera.WorldToScreenPoint(Vector3, Eye)` 并挂常驻 hook 读取返回值，之后复用；不传 `handle` 时依次尝试 `Camera.current` → 场景第一个相机。
 
 ---
 
@@ -606,6 +678,10 @@ class not found: UserDt | 候选: UserData, UserDataList
 | `U.arr.len/get/set/all/create` | 数组操作 |
 | `U.boxed(value, type)` | 装箱基元 |
 | `U.delegate(addr, cls)` | 从函数地址造委托 |
+| `U.describe(className)` | 类全貌：父类链、接口、字段、方法 |
+| `U.xref(path, limit)` | 扫模块 `.text`，找谁调用了这个方法 |
+| `U.scene(className, withPos, limit)` | 枚举场景对象，可带世界坐标 |
+| `U.w2s(x, y, z[, camHandle])` | 世界转屏幕，返回 `{x,y,z,onScreen}` |
 
 **运行时**
 
